@@ -24,6 +24,7 @@ uvicorn worker (see docker-compose.yml / Dockerfile).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -31,9 +32,32 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .discovery import Discovery, NullDiscovery
+
 logger = logging.getLogger(__name__)
 
 BatchStatus = Literal["queued", "running", "committed", "failed"]
+
+
+class ServiceUnavailableError(RuntimeError):
+    """Raised while the discovery layer is down and new work cannot be admitted.
+
+    Surfaced by the API as HTTP 503 with the standard ``{"detail": ...}`` body.
+    """
+
+
+@dataclass
+class PrepHolder:
+    """Shared state for one POST request's preparation slot lifecycle.
+
+    ``batch_id`` is set once the batch is actually enqueued.  When the discovery
+    layer drops while a request still holds its slot, the slot is not released
+    at response time: the API waits on :meth:`TrainingEngine.work_done` for that
+    batch's real training work to finish instead.
+    """
+
+    batch_id: str | None = None
+    enqueued: bool = False
 
 
 def utcnow() -> datetime:
@@ -126,12 +150,23 @@ class TrainingEngine:
         *,
         initial_intercept: float = 0.0,
         initial_slope: float = 0.0,
+        prep_concurrency: int = 4,
+        discovery: Discovery | None = None,
     ) -> None:
         if station_configs is None:
             station_configs = {
                 1: StationConfig(latency_ms=100.0, max_staleness=2),
                 2: StationConfig(latency_ms=400.0, max_staleness=2),
             }
+        if not isinstance(prep_concurrency, int) or prep_concurrency < 1:
+            raise ValueError("prep_concurrency must be a positive integer")
+        self._prep_limit = prep_concurrency
+        self._prep_slots = asyncio.Semaphore(prep_concurrency)
+        self._prep_in_use = 0
+        self._discovery: Discovery = discovery if discovery is not None else NullDiscovery()
+        # One completion event per batch still holding a deferred (disconnected)
+        # prep slot; keyed by batch id, cleaned up when work finishes.
+        self._batch_done_events: dict[str, asyncio.Event] = {}
         self._weights = np.array(
             [initial_intercept, initial_slope], dtype=np.float64
         )
@@ -156,6 +191,7 @@ class TrainingEngine:
         if self._started:
             return
         self._started = True
+        await self._discovery.start()
         for station in self._stations.values():
             station.task = asyncio.create_task(
                 self._station_loop(station), name=f"station-{station.station_id}"
@@ -172,7 +208,115 @@ class TrainingEngine:
                 await task
             except asyncio.CancelledError:
                 pass
+        await self._discovery.stop()
         self._started = False
+
+    # ----------------------------------------------------- admission / prep slots
+
+    @property
+    def discovery(self) -> Discovery:
+        return self._discovery
+
+    @property
+    def prep_limit(self) -> int:
+        return self._prep_limit
+
+    @property
+    def prep_in_use(self) -> int:
+        return self._prep_in_use
+
+    @property
+    def prep_available(self) -> int:
+        return self._prep_limit - self._prep_in_use
+
+    def _admit_connected(self) -> None:
+        if not self._discovery.connected:
+            raise ServiceUnavailableError(
+                "service discovery disconnected; new batch submissions are "
+                "not accepted until the registry connection is restored"
+            )
+
+    async def _acquire_prep_slot(self) -> None:
+        """Wait for a preparation slot, aborting promptly on a discovery drop.
+
+        Waiters never take a slot while disconnected: if the discovery layer
+        drops while the request is still queued on the semaphore the wait is
+        cancelled and :class:`ServiceUnavailableError` propagates.
+        """
+
+        self._admit_connected()
+        acquire = asyncio.create_task(self._prep_slots.acquire())
+        wait_disconnect = asyncio.create_task(
+            self._discovery.disconnected.wait()
+        )
+        try:
+            await asyncio.wait(
+                {acquire, wait_disconnect}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not acquire.done():
+                raise ServiceUnavailableError(
+                    "service discovery disconnected while waiting for a "
+                    "preparation slot; batch was not accepted"
+                )
+            # Surface any (unexpected) acquire failure by re-awaiting it.
+            await acquire
+            self._prep_in_use += 1
+        finally:
+            wait_disconnect.cancel()
+            if not acquire.done():
+                acquire.cancel()
+            # Only cancellation of the just-cancelled waiter is expected here.
+            with contextlib.suppress(asyncio.CancelledError):
+                await acquire
+
+    def _release_prep_slot(self) -> None:
+        self._prep_in_use -= 1
+        self._prep_slots.release()
+
+    @contextlib.asynccontextmanager
+    async def prep_slot(self, holder: PrepHolder) -> Any:
+        """Gate the whole POST preparation phase with a bounded slot.
+
+        On a *normal* request the slot is released when preparation (decode,
+        validation, array conversion, enqueue) and the API response assembly
+        finish.  When discovery drops while the slot is held and the batch made
+        it into a station queue, release is deferred until that batch's actual
+        training work ends, matching the rule that preparation capacity comes
+        back only once the work it admitted has drained.
+        """
+
+        await self._acquire_prep_slot()
+        try:
+            yield
+        finally:
+            deferred = (
+                holder.enqueued
+                and holder.batch_id is not None
+                and not self._discovery.connected
+            )
+            if deferred:
+                batch_id = holder.batch_id
+                assert batch_id is not None
+                logger.info(
+                    "prep slot deferred until batch %s training finishes "
+                    "(discovery disconnected)",
+                    batch_id,
+                )
+                event = asyncio.Event()
+                self._batch_done_events[batch_id] = event
+                await event.wait()
+                self._batch_done_events.pop(batch_id, None)
+            # NOTE: no ``return`` in this finally - a bare return inside a
+            # generator's finally would suppress any exception propagating
+            # through the yielded body (422/503 must keep propagating).
+            self._release_prep_slot()
+
+    async def work_done(self, batch_id: str) -> None:
+        """Signal completion of a batch whose prep slot release was deferred."""
+
+        event = self._batch_done_events.get(batch_id)
+        if event is not None:
+            event.set()
 
     # ------------------------------------------------------------------- reads
 
@@ -245,17 +389,26 @@ class TrainingEngine:
         batch_id: str,
         samples: np.ndarray,
         station_id: int | None = None,
+        holder: PrepHolder | None = None,
     ) -> tuple[BatchRecord, bool]:
         """Register and enqueue a batch.  Returns ``(record, duplicate)``.
 
         Duplicate IDs never create a second job and never update twice; the
         caller gets the original record's current progress instead.
+
+        The discovery connection is re-checked inside the registry lock right
+        before the actual enqueue, closing the race where the registry drops
+        while the request was holding a preparation slot.
         """
 
         async with self._registry_lock:
             existing = self._batches.get(batch_id)
             if existing is not None:
                 return existing, True
+
+            # Second admission gate: refuse to enqueue if discovery dropped
+            # while this request was preparing.
+            self._admit_connected()
 
             chosen = (
                 station_id
@@ -268,6 +421,9 @@ class TrainingEngine:
             self._batches[batch_id] = record
             # Unbounded queue: put_nowait cannot block while holding the lock.
             self._stations[chosen].queue.put_nowait(batch_id)
+            if holder is not None:
+                holder.batch_id = batch_id
+                holder.enqueued = True
             return record, False
 
     def update_station(self, station_id: int, changes: dict[str, Any]) -> None:
@@ -414,3 +570,6 @@ class TrainingEngine:
                     record.finished_at = utcnow()
             finally:
                 station.queue.task_done()
+                # Whether committed or failed, the real work on this batch has
+                # ended; any deferred prep slot waiting on it may now return.
+                await self.work_done(batch_id)
